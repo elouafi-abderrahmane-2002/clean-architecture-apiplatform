@@ -1,73 +1,240 @@
-# Clean Architecture with Symfony 6.1 / ApiPlatform 3.0
+# 🏛️ Symfony 6 + API Platform — Clean Architecture & DDD
 
-## Implementation study of CleanArchitecture through the must elegant way with using PHP Symfony & ApiPlatform
+Une refonte d'application legacy comme Hermes 2 ne se fait pas en ajoutant
+des features sur du code existant — elle se fait en posant une architecture
+nouvelle, modulaire, testable, que l'on peut faire évoluer sans tout casser.
+Ce projet implémente cette architecture en Symfony 6 + API Platform 3,
+avec une structuration DDD par contextes métier.
 
-### Introduction
-After months of looking at articles about Clean Architecture, I couldn't find an example implementation that was comprehensive enough or elegant enough (often sloppy or violates the concepts).
+---
 
-This project is as a [Kata](https://fr.wikipedia.org/wiki/Kata_(programmation)) to study implementation of Clean Architecture in PHP project with using Symfony & ApiPlatform framework.
+## Architecture par contextes — structure DDD
 
-No need yet lot of features, this is just a [Kata](https://fr.wikipedia.org/wiki/Kata_(programmation)) for find the most elegant way to realize it.
+```
+  src/
+  │
+  ├── Common/                    ← éléments partagés entre contextes
+  │   ├── Application/
+  │   │   └── Dto/
+  │   │       └── RequestDtoInterface.php
+  │   ├── Domain/
+  │   │   └── Bus/               ← interfaces Command/Query bus
+  │   └── Infrastructure/
+  │       └── Symfony/           ← résolveurs Symfony custom
+  │
+  ├── User/                      ← contexte User (DDD Bounded Context)
+  │   ├── Application/
+  │   │   ├── Command/           ← CreateUserCommand, UpdateUserCommand
+  │   │   ├── Query/             ← GetUserQuery, ListUsersQuery
+  │   │   └── Handler/           ← un handler par command/query
+  │   ├── Domain/
+  │   │   ├── Entity/
+  │   │   │   └── User.php       ← entité domain pure, sans annotation Doctrine
+  │   │   ├── Repository/
+  │   │   │   └── UserRepositoryInterface.php  ← contrat, pas d'EF
+  │   │   └── Event/
+  │   │       └── UserCreatedEvent.php
+  │   └── Infrastructure/
+  │       ├── Persistence/
+  │       │   └── DoctrineUserRepository.php   ← implémente l'interface
+  │       └── Api/
+  │           └── UserController.php           ← entrée API Platform
+  │
+  ├── Messaging/                 ← contexte Messagerie
+  └── Authentication/            ← contexte Auth (JWT)
+```
 
-### Project tree structure
-I choose to organize my folders as contexts which contains all layers of clean architecture. Popular other alternative is to have all layers on root.
+---
 
-#### Contexts structure
-Actually we have a **Messaging** context (manage conversations, messages & conversations participants) and contexts **User**, **Workspace** and **Authentication**. **Common** context contains class used by other contexts.
+## Entité Domain — pure, sans annotation Doctrine
 
-#### Layers structure
-![](./docs/images/flow-clean-architecture.jpg)
+```php
+// User/Domain/Entity/User.php
+// Zéro dépendance à Doctrine ou Symfony dans le Domain
 
-##### UserInterface
-Represents the entry points of the application, it can be a REST API Controller, a Consumer, a CLI Command etc...
+declare(strict_types=1);
 
-##### Application
-This is a border between **UserInterface** layer and **Domain** layer.
+namespace App\User\Domain\Entity;
 
-It must be the guarantor of the isolation of the domain to which it belongs by never returning an entity but structured data which has no behavior.
+use App\User\Domain\Event\UserCreatedEvent;
 
-Communication is done through message buses. (MessageBus: Command & Query)
+final class User
+{
+    private array $domainEvents = [];
 
-He contains the UseCases (**Interactor**) implemented as Handler of MessageBus with for each Command or Query (**InputPort**) and return DTO or nothing (**OutputPort**).
+    public function __construct(
+        private readonly UserId    $id,
+        private string             $email,
+        private string             $passwordHash,
+        private UserRole           $role = UserRole::USER,
+        private \DateTimeImmutable $createdAt = new \DateTimeImmutable(),
+    ) {}
 
-##### Domain
-Most important of all, this layer is the representation of the business, defined the invariants (set of rules engraved in marble) which ensures the consistency of the code with the business and should be readable enough to be understood by a person who knows the business, but without necessarily any background or technical knowledge. Only the Application layer is authorized to manipulate its objects.
+    public static function create(UserId $id, string $email, string $passwordHash): self
+    {
+        $user = new self($id, $email, $passwordHash);
+        $user->raise(new UserCreatedEvent($id, $email));
+        return $user;
+    }
 
-###### Entity
-This is a DomainObject, a structure with methods to apply operation on himself or on theirs aggregates with control of correct business rules applied.
+    public function changeEmail(string $newEmail): void
+    {
+        if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+            throw new \InvalidArgumentException("Email invalide : $newEmail");
+        }
+        $this->email = $newEmail;
+    }
 
-These entities are often a representation in object of datatable and in this project, is currently managed by Doctrine ORM.
+    public function promote(UserRole $role): void
+    {
+        $this->role = $role;
+    }
 
-###### AggregateRoot
-This is an entrypoint to process operation on Entities of a domain. In each domain we have an Aggregate Root and the others entities are aggregate of these.
+    // Domain Events — collectés, dispatchés par l'Infrastructure
+    public function raise(object $event): void
+    {
+        $this->domainEvents[] = $event;
+    }
 
-###### ValueObject
-This is a domain object which encapsulate business rules but should stay immuable.
+    public function pullDomainEvents(): array
+    {
+        $events = $this->domainEvents;
+        $this->domainEvents = [];
+        return $events;
+    }
 
-###### Repository
-Repository is an interface for be used by Application layer as abstraction and respect rules that domain layer should not see implementation details helped with concept of dependency inversion.
+    // Getters
+    public function getId(): UserId    { return $this->id; }
+    public function getEmail(): string { return $this->email; }
+    public function getRole(): UserRole { return $this->role; }
+}
+```
 
-##### Infrastructure
-This layer is responsible for implementing the abstractions of domain services and repositories by implementing their interfaces. These implementations or concrete classes will be injected via the principle of dependency inversion. This layer makes the link with all the external services (Database, Partner API, File storage, Asynchronous message publication, Send mail, ...)
+---
 
-### Install project
+## Repository — interface dans le Domain, implémentation dans l'Infrastructure
 
-`make install`
+```php
+// User/Domain/Repository/UserRepositoryInterface.php
+interface UserRepositoryInterface
+{
+    public function findById(UserId $id): ?User;
+    public function findByEmail(string $email): ?User;
+    public function save(User $user): void;
+    public function delete(UserId $id): void;
+}
 
-### Launch project
+// User/Infrastructure/Persistence/DoctrineUserRepository.php
+final class DoctrineUserRepository implements UserRepositoryInterface
+{
+    public function __construct(
+        private readonly EntityManagerInterface $em
+    ) {}
 
-`make start`
+    public function findById(UserId $id): ?User
+    {
+        return $this->em->find(UserEntity::class, $id->value());
+    }
 
-### Local project url
+    public function save(User $user): void
+    {
+        // Mapper Domain → Entity Doctrine
+        $entity = UserEntityMapper::fromDomain($user);
+        $this->em->persist($entity);
+        $this->em->flush();
 
-`api.lab-ddd.localhost`
+        // Dispatcher les Domain Events après la persistance
+        foreach ($user->pullDomainEvents() as $event) {
+            $this->eventDispatcher->dispatch($event);
+        }
+    }
+}
+```
 
-### Quality
+---
 
-Actually with too refactorings, I don't think it the time to implement quality tools but will be implemented in futur.
+## Command Handler — orchestration sans couplage à l'Infrastructure
 
-- Writing functional tests with control of OpenAPI specifications
-- Add deptrack control to ensure that layers rules dependencies aren't violated.
-- Add PHP static analyzer.
-- Add workflow to operate check of previous installed tools on each pull request.
-- ...
+```php
+// User/Application/Handler/CreateUserHandler.php
+final readonly class CreateUserHandler
+{
+    public function __construct(
+        private UserRepositoryInterface $users,
+        private PasswordHasherInterface $hasher,
+    ) {}
+
+    public function __invoke(CreateUserCommand $command): UserId
+    {
+        // Vérifier unicité
+        if ($this->users->findByEmail($command->email) !== null) {
+            throw new UserAlreadyExistsException($command->email);
+        }
+
+        // Créer l'entité domain
+        $id   = UserId::generate();
+        $hash = $this->hasher->hash($command->password);
+        $user = User::create($id, $command->email, $hash);
+
+        // Persister (Domain Events dispatchés dans le repository)
+        $this->users->save($user);
+
+        return $id;
+    }
+}
+```
+
+---
+
+## Tests PHPUnit — handler isolé sans base de données
+
+```php
+class CreateUserHandlerTest extends TestCase
+{
+    private MockObject $repoMock;
+    private MockObject $hasherMock;
+    private CreateUserHandler $handler;
+
+    protected function setUp(): void
+    {
+        $this->repoMock   = $this->createMock(UserRepositoryInterface::class);
+        $this->hasherMock = $this->createMock(PasswordHasherInterface::class);
+        $this->handler    = new CreateUserHandler($this->repoMock, $this->hasherMock);
+    }
+
+    public function testCreateUserSuccessfully(): void
+    {
+        $this->repoMock->method('findByEmail')->willReturn(null);
+        $this->hasherMock->method('hash')->willReturn('hashed_password');
+        $this->repoMock->expects($this->once())->method('save');
+
+        $id = ($this->handler)(new CreateUserCommand('user@test.com', 'secret123'));
+
+        $this->assertInstanceOf(UserId::class, $id);
+    }
+
+    public function testThrowsIfEmailAlreadyExists(): void
+    {
+        $existingUser = User::create(UserId::generate(), 'user@test.com', 'hash');
+        $this->repoMock->method('findByEmail')->willReturn($existingUser);
+
+        $this->expectException(UserAlreadyExistsException::class);
+        ($this->handler)(new CreateUserCommand('user@test.com', 'secret'));
+    }
+}
+```
+
+---
+
+## Ce que j'ai appris
+
+Séparer l'entité Domain de l'entité Doctrine semble être du travail en double.
+En pratique, c'est ce qui permet de faire évoluer le schéma de base de données
+sans toucher aux règles métier — et inversement. Sur une refonte comme Hermes 2,
+c'est crucial : on peut migrer progressivement le schéma SQL sans régression
+sur la logique applicative, car elles sont dans des couches indépendantes.
+
+---
+
+*Projet réalisé dans le cadre de ma formation ingénieur — ENSET Mohammedia*
+*Par **Abderrahmane Elouafi** · [LinkedIn](https://www.linkedin.com/in/abderrahmane-elouafi-43226736b/) · [Portfolio](https://my-first-porfolio-six.vercel.app/)*
